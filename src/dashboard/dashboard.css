@@ -880,3 +880,33 @@ button.danger:hover { border-color: #c04040; color: #c04040; }
   gap: 8px;
   justify-content: flex-end;
 }
+
+#ov-top {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.3;
+}
+
+.stat-card { min-width: 0; }
+.table-box table { table-layout: fixed; }
+.table-box th:first-child { width: 60%; }
+.table-box th:last-child { width: 15%; text-align: right; }
+
+.site-link, .site-row .site-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-right: 12px;
+  font: 500 13px/1.45 'Space Grotesk', sans-serif;
+}
+
+.site-link small, .site-name small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-dim);
+  font: 10px/1.4 'JetBrains Mono', monospace;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}

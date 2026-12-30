@@ -137,14 +137,14 @@ async function init() {
     setTimeout(() => { btn.textContent = 'Save changes' }, 2000)
   })
 
-  // Removes learned sites only — screen time and settings are preserved
+  // Removes learned pages and sites — screen time and settings are preserved
   document.getElementById('clear-cache-btn')!.addEventListener('click', async () => {
     if (!await askConfirm({
       title: 'Reset algorithm?',
-      message: 'Clears saved site picks and API stats. Tabwise will re-ask and relearn from your answers. Screen time is kept.',
+      message: 'Clears saved page and site picks and API stats. Tabwise will re-ask and relearn from your answers. Screen time is kept.',
       confirmLabel: 'Reset',
     })) return
-    await chrome.storage.local.remove(['learnedSites', 'apiUsage'])
+    await chrome.storage.local.remove(['learnedSites', 'learnedPages', 'apiUsage'])
     chrome.runtime.sendMessage({ type: 'INVALIDATE_CACHE' }) // drop background's in-memory RAG cache
     const btn = document.getElementById('clear-cache-btn')!
     btn.textContent = 'Algorithm reset!'

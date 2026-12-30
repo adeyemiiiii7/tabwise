@@ -66,3 +66,14 @@ export const DEFAULT_SETTINGS: Settings = {
   inactivityThresholdHours: 24,
   onboardingComplete: false,
 }
+
+export interface PageVisit {
+  url: string
+  title: string
+  seconds: number
+  category?: string
+}
+
+export interface PageHistory {
+  [date: string]: Record<string, PageVisit>
+}

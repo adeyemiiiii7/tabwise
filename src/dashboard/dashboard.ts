@@ -1,5 +1,7 @@
+import { recordForTab } from '../lib/pageMemory'
 import { localDateKey, localDayStart } from '../lib/dates'
-import { readScreenTime } from '../lib/screenTimeClient'
+import type { ActivityRow } from '../lib/activity'
+import { readScreenTime, readActivity } from '../lib/screenTimeClient'
 import { Chart, registerables } from 'chart.js'
 import { getTabRecords, getSettings, saveSettings, clearAllData, getQuotaBlock, clearQuotaBlock, isQuotaBlockedToday, getSiteMemoryHints, SiteMemoryHint } from '../lib/storage'
 import { getProvider } from '../lib/ai'
@@ -42,6 +44,7 @@ let weekChart: Chart | null = null
 let catChart: Chart | null = null
 
 function fmt(s: number): string {
+  if (s > 0 && s < 1) return '<1s'
   s = Math.floor(s)
   if (s < 60) return `${s}s`
   if (s < 3600) return `${Math.floor(s / 60)}m`
@@ -117,57 +120,74 @@ document.querySelectorAll<HTMLAnchorElement>('[data-view]').forEach(a => {
 const initialHash = location.hash.slice(1)
 if (VIEWS.includes(initialHash)) showView(initialHash)
 
-async function init() {
-  const [screentime, records, settings] = await Promise.all([
-    readScreenTime(),
-    getTabRecords(),
-    getSettings(),
-  ])
-
-  const today = screentime[todayKey()] ?? {}
-  const totalToday = Object.values(today).reduce((a, b) => a + b, 0)
-  const topSite = Object.entries(today).sort((a, b) => b[1] - a[1])[0]
-
-  const catColors: Record<string, string> = {}
-  settings.categories.forEach(c => { catColors[c.name] = c.color })
-
-  // Multiple tabs of the same domain create separate records; keep the most recently visited.
-  const domainMap = new Map<string, typeof records[0]>()
-  for (const r of records) {
-    const existing = domainMap.get(r.domain)
-    if (!existing || r.lastVisited > existing.lastVisited) domainMap.set(r.domain, r)
+function pageLink(row: ActivityRow, className: string) {
+  const link = document.createElement('a')
+  link.href = row.url
+  link.target = '_blank'
+  link.rel = 'noopener noreferrer'
+  link.className = className
+  link.textContent = row.title
+  link.title = row.title
+  if (row.title !== row.domain) {
+    const domain = document.createElement('small')
+    domain.textContent = row.domain
+    link.appendChild(domain)
   }
-  const uniqueRecords = Array.from(domainMap.values())
+  return link
+}
 
-  const todayStart = localDayStart()
-  const organisedToday = records.filter(r => r.lastVisited >= todayStart).length
+function categoryBadge(row: ActivityRow, categories: Category[]) {
+  const badge = document.createElement('span')
+  badge.className = 'cat-badge'
+  const dot = document.createElement('span')
+  dot.className = 'cat-dot'
+  dot.style.background = categories.find(c => c.name === row.category)?.color ?? 'var(--text-dim)'
+  badge.append(dot, row.category ?? '—')
+  return badge
+}
 
-  el('ov-time').textContent = fmt(totalToday)
-  el('ov-tabs').textContent = String(organisedToday)
-  el('ov-top').textContent = topSite?.[0] ?? '—'
-  el('ov-date').textContent = new Date().toLocaleDateString('en-US', {
-    weekday: 'long', month: 'long', day: 'numeric',
-  })
+function categoryTime(rows: ActivityRow[], name: string) {
+  return rows.reduce((sum, row) => row.category === name ? sum + row.seconds : sum, 0)
+}
 
-  const days = last7Days()
+async function init() {
+  let activity = await readActivity()
+  const { settings } = activity
+  let today = activity.rows(todayKey())
+
+  function renderOverview() {
+    el('ov-date').textContent = new Date().toLocaleDateString('en-US', {
+      weekday: 'long', month: 'long', day: 'numeric',
+    })
+    const todayStart = localDayStart()
+    el('ov-time').textContent = fmt(today.reduce((sum, row) => sum + row.seconds, 0))
+    el('ov-tabs').textContent = String(activity.records.filter(r => r.lastVisited >= todayStart).length)
+    el('ov-top').textContent = today[0]?.title ?? '—'
+    el('ov-top').title = el('ov-top').textContent
+    const tbody = el('top-sites-body')
+    tbody.replaceChildren()
+    for (const row of today.slice(0, 10)) {
+      const tr = document.createElement('tr')
+      tr.insertCell().appendChild(pageLink(row, 'site-link'))
+      tr.insertCell().appendChild(categoryBadge(row, settings.categories))
+      tr.insertCell().textContent = fmt(row.seconds)
+      tbody.appendChild(tr)
+    }
+  }
+  renderOverview()
+
+  let days = last7Days()
   const dayLabels = days.map(d => new Date(d + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short' }))
 
+  const week = days.map(activity.rows)
   const catDatasets = settings.categories.map(cat => ({
     label: cat.name,
-    data: days.map(d => {
-      const daySites = screentime[d] ?? {}
-      const secs = Object.entries(daySites).reduce((sum, [domain, s]) => {
-        const rec = domainMap.get(domain)
-        return rec?.category === cat.name ? sum + s : sum
-      }, 0)
-      return Math.round(secs / 60 * 10) / 10
-    }),
+    data: week.map(rows => categoryTime(rows, cat.name) / 60),
     backgroundColor: cat.color,
     borderRadius: 0,
     borderSkipped: false,
   }))
-
-  const weekTotals = days.map(d => Object.values(screentime[d] ?? {}).reduce((a, b) => a + b, 0))
+  const weekTotals = week.map(rows => rows.reduce((sum, row) => sum + row.seconds, 0))
 
   if (weekChart) weekChart.destroy()
   weekChart = new Chart(el('week-chart') as HTMLCanvasElement, {
@@ -212,14 +232,9 @@ async function init() {
     },
   })
 
-  const categorySeconds: Record<string, number> = {}
-  for (const [domain, secs] of Object.entries(today)) {
-    const cat = domainMap.get(domain)?.category
-    if (cat) categorySeconds[cat] = (categorySeconds[cat] ?? 0) + secs
-  }
   const catLabels = settings.categories.map(c => c.name)
-  const catValues = catLabels.map(name => categorySeconds[name] ?? 0)
-  const catBg = catLabels.map(name => catColors[name] ?? '#333')
+  const catValues = catLabels.map(name => categoryTime(today, name))
+  const catBg = settings.categories.map(c => c.color)
 
   if (catChart) catChart.destroy()
   catChart = new Chart(el('cat-chart') as HTMLCanvasElement, {
@@ -237,82 +252,41 @@ async function init() {
     },
   })
 
-  const tbody = el('top-sites-body')
-  Object.entries(today)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10)
-    .forEach(([domain, secs]) => {
-      const record = domainMap.get(domain)
-      const cat = record?.category ?? '—'
-      const color = catColors[cat] ?? 'var(--text-dim)'
-      const tr = document.createElement('tr')
-      tr.innerHTML = `
-        <td><a href="https://${domain}" target="_blank" class="site-link">${domain}</a></td>
-        <td style="color:var(--text-dim);font-size:12px"><span class="cat-dot" style="background:${color}"></span>${cat}</td>
-        <td>${fmt(secs)}</td>
-      `
-      tbody.appendChild(tr)
-    })
-
   let sitesFilter = 'All'
   const filtersEl = el('sites-filters')
   const sitesListEl = el('sites-list')
 
   function renderSites() {
     sitesListEl.innerHTML = ''
-    const dayData = screentime[selectedSiteDay] ?? {}
-    const screentimeDomains = Object.keys(dayData)
-
-    const dayStart = new Date(selectedSiteDay + 'T00:00:00').getTime()
-    const dayEnd = dayStart + 86_400_000
-    const visitedOnDay = uniqueRecords
-      .filter(r => r.lastVisited >= dayStart && r.lastVisited < dayEnd && !dayData[r.domain])
-      .map(r => r.domain)
-
-    const allDomains = [...screentimeDomains, ...visitedOnDay]
-    const filtered = sitesFilter === 'All'
-      ? allDomains
-      : allDomains.filter(d => (domainMap.get(d)?.category ?? '—') === sitesFilter)
-    const sorted = [...filtered].sort((a, b) => (dayData[b] ?? 0) - (dayData[a] ?? 0))
-
-    if (sorted.length === 0) {
-      sitesListEl.innerHTML = `<div class="empty-state">${
-        screentimeDomains.length === 0 ? 'No sites tracked on this day' : 'No sites in this category'
-      }</div>`
+    const entries = activity.rows(selectedSiteDay)
+    const filtered = entries.filter(row => sitesFilter === 'All' || row.category === sitesFilter)
+    if (!filtered.length) {
+      const empty = document.createElement('div')
+      empty.className = 'empty-state'
+      empty.textContent = entries.length ? 'No pages in this category' : 'No pages tracked on this day'
+      sitesListEl.appendChild(empty)
       return
     }
 
-    sorted.forEach(domain => {
-      const record = domainMap.get(domain)
-      const cat = record?.category ?? '—'
-      const color = catColors[cat] ?? 'var(--text-dim)'
-      const time = dayData[domain] ?? 0
+    for (const entry of filtered) {
       const row = document.createElement('div')
       row.className = 'site-row'
-      row.innerHTML = `
-        <a href="https://${domain}" target="_blank" class="site-name">${domain}</a>
-        <span class="cat-badge">
-          <span class="cat-dot" style="background:${color}"></span>${cat}
-        </span>
-        <span class="site-time">${time > 0 ? fmt(time) : '—'}</span>
-        ${time > 0 ? `<button class="site-delete-btn" title="Remove from this day">✕</button>` : ''}
-      `
-      if (time > 0) {
-        row.querySelector('.site-delete-btn')!.addEventListener('click', async () => {
-          // Deletion goes through the service worker so it serializes against the
-          // 30s screen-time flush — a direct write from this page could be clobbered.
-          const reply = await chrome.runtime.sendMessage({
-            type: 'DELETE_SITE_TIME',
-            date: selectedSiteDay,
-            domain,
-          }) as { success: boolean }
-          if (!reply.success) return
-          delete screentime[selectedSiteDay][domain]
-          row.remove()
+      const time = document.createElement('span')
+      time.className = 'site-time'
+      time.textContent = fmt(entry.seconds)
+      const remove = document.createElement('button')
+      remove.className = 'site-delete-btn'
+      remove.title = 'Remove from this day'
+      remove.textContent = '✕'
+      remove.addEventListener('click', async () => {
+        const reply = await chrome.runtime.sendMessage({
+          type: 'DELETE_SITE_TIME', date: selectedSiteDay, domain: entry.domain, id: entry.id,
         })
-      }
+        if (reply?.success) await refreshActivity()
+      })
+      row.append(pageLink(entry, 'site-name'), categoryBadge(entry, settings.categories), time, remove)
       sitesListEl.appendChild(row)
-    })
+    }
   }
 
   function buildWeekStrip() {
@@ -368,9 +342,6 @@ async function init() {
 
   const catsGrid = el('cats-grid')
   settings.categories.forEach(cat => {
-    const sitesInCat = uniqueRecords.filter(r => r.category === cat.name)
-    const timeInCat = sitesInCat.reduce((sum, r) => sum + (today[r.domain] ?? 0), 0)
-
     const card = document.createElement('div')
     card.className = 'cat-card'
     card.innerHTML = `
@@ -380,13 +351,12 @@ async function init() {
           : `<span class="cat-dot large" style="background:${cat.color}"></span>`}
         <span class="cat-card-name">${cat.name}</span>
       </div>
-      <div class="cat-card-stats">
-        <span>${sitesInCat.length} site${sitesInCat.length !== 1 ? 's' : ''}</span>
-        <span>${timeInCat > 0 ? fmt(timeInCat) + ' today' : 'No activity today'}</span>
-      </div>
+      <div class="cat-card-stats"><span></span><span></span></div>
     `
     card.addEventListener('click', () => {
       sitesFilter = cat.name
+      selectedSiteDay = todayKey()
+      buildWeekStrip()
       showView('sites')
       filtersEl.querySelectorAll('.filter-chip').forEach(c => c.classList.remove('active'))
       filtersEl.querySelectorAll<HTMLButtonElement>('.filter-chip').forEach(c => {
@@ -396,6 +366,47 @@ async function init() {
     })
     catsGrid.appendChild(card)
   })
+
+  function renderCategoryStats() {
+    catsGrid.querySelectorAll('.cat-card-stats').forEach((stats, i) => {
+      const name = settings.categories[i].name
+      const count = today.filter(row => row.category === name).length
+      const seconds = categoryTime(today, name)
+      stats.children[0].textContent = `${count} page${count === 1 ? '' : 's'}`
+      stats.children[1].textContent = seconds ? fmt(seconds) + ' today' : 'No activity today'
+    })
+  }
+  renderCategoryStats()
+
+  async function refreshActivity() {
+    activity = await readActivity()
+    if (days[6] !== todayKey()) {
+      if (selectedSiteDay === days[6] || selectedSiteDay < last7Days()[0]) selectedSiteDay = todayKey()
+      days = last7Days()
+      days.forEach((day, i) => {
+        dayLabels[i] = new Date(day + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short' })
+      })
+      buildWeekStrip()
+    }
+    today = activity.rows(todayKey())
+    renderOverview()
+    renderSites()
+    renderCategoryStats()
+    const refreshed = days.map(activity.rows)
+    refreshed.forEach((rows, i) => { weekTotals[i] = rows.reduce((sum, row) => sum + row.seconds, 0) })
+    catLabels.forEach((name, i) => {
+      catValues[i] = categoryTime(today, name)
+      if (weekChart) weekChart.data.datasets[i].data = refreshed.map(rows => categoryTime(rows, name) / 60)
+    })
+    if (catChart) catChart.data.datasets[0].data = catValues
+    weekChart?.update('none')
+    catChart?.update('none')
+  }
+  function refreshWhenVisible() {
+    if (!document.hidden) refreshActivity().catch(err => console.error('[Tabwise] Activity refresh failed:', err))
+  }
+  setInterval(refreshWhenVisible, 10000)
+  document.addEventListener('visibilitychange', refreshWhenVisible)
 
   const quotaBlock = await getQuotaBlock()
   const existingBanner = document.getElementById('quota-banner')
@@ -571,10 +582,10 @@ async function init() {
   el('clear-cache-btn').addEventListener('click', async () => {
     if (!await askConfirm({
       title: 'Reset algorithm?',
-      message: 'Clears saved site picks and API stats. Screen time is kept.',
+      message: 'Clears saved page and site picks and API stats. Screen time is kept.',
       confirmLabel: 'Reset',
     })) return
-    await chrome.storage.local.remove(['learnedSites', 'apiUsage'])
+    await chrome.storage.local.remove(['learnedSites', 'learnedPages', 'apiUsage'])
     chrome.runtime.sendMessage({ type: 'INVALIDATE_CACHE' })
     const btn = el('clear-cache-btn')
     btn.textContent = 'Done!'
@@ -609,68 +620,6 @@ async function init() {
 }
 
 init()
-
-async function refreshScreenTime() {
-  const [st] = await Promise.all([readScreenTime(), getSettings()])
-  const today = st[todayKey()] ?? {}
-
-  function liveSeconds(domain: string): number {
-    return today[domain] ?? 0
-  }
-
-  const allDomains = new Set(Object.keys(today))
-  const totalToday = Array.from(allDomains).reduce((sum, d) => sum + liveSeconds(d), 0)
-  const ovTime = document.getElementById('ov-time')
-  if (ovTime) ovTime.textContent = fmt(totalToday)
-
-  const topEntry = Array.from(allDomains)
-    .map(d => [d, liveSeconds(d)] as [string, number])
-    .sort((a, b) => b[1] - a[1])[0]
-  const ovTop = document.getElementById('ov-top')
-  if (ovTop && topEntry) ovTop.textContent = topEntry[0]
-
-  const tbody = document.getElementById('top-sites-body')
-  if (tbody) {
-    tbody.querySelectorAll<HTMLTableRowElement>('tr').forEach(row => {
-      const link = row.querySelector<HTMLAnchorElement>('.site-link')
-      const timeCell = row.cells[2]
-      if (!link || !timeCell) return
-      const secs = liveSeconds(link.textContent?.trim() ?? '')
-      if (secs > 0) timeCell.textContent = fmt(secs)
-    })
-  }
-
-  if (selectedSiteDay === todayKey()) {
-    document.querySelectorAll<HTMLElement>('.site-row').forEach(row => {
-      const nameEl = row.querySelector<HTMLElement>('.site-name')
-      const timeEl = row.querySelector<HTMLElement>('.site-time')
-      if (!nameEl || !timeEl) return
-      const secs = liveSeconds(nameEl.textContent?.trim() ?? '')
-      timeEl.textContent = secs > 0 ? fmt(secs) : '—'
-    })
-  }
-
-  const records = await getTabRecords()
-  const domainMap = new Map<string, typeof records[0]>()
-  for (const r of records) {
-    const ex = domainMap.get(r.domain)
-    if (!ex || r.lastVisited > ex.lastVisited) domainMap.set(r.domain, r)
-  }
-  document.querySelectorAll<HTMLElement>('.cat-card').forEach(card => {
-    const nameEl = card.querySelector<HTMLElement>('.cat-card-name')
-    const statsEl = card.querySelector<HTMLElement>('.cat-card-stats')
-    if (!nameEl || !statsEl) return
-    const catName = nameEl.textContent?.trim() ?? ''
-    const sitesInCat = Array.from(domainMap.values()).filter(r => r.category === catName)
-    const timeInCat = sitesInCat.reduce((sum, r) => sum + liveSeconds(r.domain), 0)
-    const spans = statsEl.querySelectorAll('span')
-    if (spans[1]) {
-      spans[1].textContent = timeInCat > 0 ? `${fmt(timeInCat)} today` : 'No activity today'
-    }
-  })
-}
-
-setInterval(refreshScreenTime, 10_000)
 
 // Badge labels — shown as a tag on tabs with noticeably high footprint
 const SITE_LABELS: Record<string, string> = {
@@ -938,7 +887,7 @@ async function renderResources() {
 
   tabsSorted.forEach(tab => {
     const domain   = new URL(tab.url!).hostname.replace(/^www\./, '')
-    const rec            = tabRecords.find(r => r.tabId === tab.id) ?? tabRecords.find(r => r.domain === domain)
+    const rec            = recordForTab(tabRecords, tab)
     const heavy          = SITE_LABELS[domain]
     const { mb: memMB, real: memReal } = tabMemMB(tab.id!, domain)
     const memDisplay     = memReal ? `${memMB} MB` : `~${memMB} MB`
@@ -993,10 +942,10 @@ async function renderResources() {
   const inactiveTabs = validTabs
     .map(tab => {
       const domain = new URL(tab.url!).hostname.replace(/^www\./, '')
-      const rec    = tabRecords.find(r => r.tabId === tab.id) ?? tabRecords.find(r => r.domain === domain)
+      const rec    = recordForTab(tabRecords, tab)
       return { tab, domain, rec, lastVisited: rec?.lastVisited ?? 0 }
     })
-    .filter(t => t.lastVisited < oneHourAgo && !t.tab.active)
+    .filter(t => t.rec && t.lastVisited < oneHourAgo && !t.tab.active)
     .sort((a, b) => a.lastVisited - b.lastVisited)
 
   const inactiveTbody = el('res-inactive-body')

@@ -1,6 +1,7 @@
-import { getSettings, getLearnedSites, saveLearnedSite, saveSiteMemoryHint } from '../lib/storage'
+import { removeActivity } from '../lib/activity'
+import { getSettings, getSavedCategories, saveLearnedPage, saveLearnedSite, saveSiteMemoryHint } from '../lib/storage'
 import { getProvider, QuotaExceededError } from '../lib/ai'
-import { isValidTab, tabToRecord, getDomain } from '../lib/tabs'
+import { tabToRecord, getDomain } from '../lib/tabs'
 import { moveTabToCategory, moveGroupToNewWindow, invalidateGroupCache, colorFromHex } from '../lib/groups'
 import { getActiveTime } from '../lib/screentime'
 import { setupScreenTimeTracking } from '../lib/trackingEvents'
@@ -10,7 +11,8 @@ import { matchCategory, CategoryNotFoundError } from '../lib/categorizer'
 import { buildRAGContext, recordAPICall } from '../lib/rag'
 import { offlineCategorize, NoCategoryDecisionError } from '../lib/offlineCategorizer'
 import { isAmbiguous } from '../lib/knownSites'
-import { PageMetadata, Category, TabRecord } from '../types'
+import { pageTarget, PageTarget, savedCategory, recordForTab } from '../lib/pageMemory'
+import { PageMetadata, Category, TabRecord, Settings } from '../types'
 
 let cachedRAGContext: Awaited<ReturnType<typeof buildRAGContext>> | null = null
 
@@ -25,9 +27,7 @@ function invalidateRAGCache() {
   cachedRAGContext = null
 }
 
-// Prevents onCreated + onUpdated from double-processing the same tab and stops SPA
-// navigation from re-grouping on every route change.
-const lastHandled = new Map<number, string>()
+const lastHandled = new Map<number, PageTarget>()
 
 // Held during settings sync so handleTab skips and avoids creating race duplicates.
 let syncLock = false
@@ -54,116 +54,90 @@ async function fetchPageMetadata(tabId: number): Promise<PageMetadata | null> {
   }
 }
 
-async function applyOfflineDecision(
-  tabId: number,
-  windowId: number,
-  domain: string,
-  url: string,
-  title: string,
-  categoryNames: string[],
-  metadata: PageMetadata | null,
-  categories: Category[],
-  ambiguous: boolean,
-  tab: chrome.tabs.Tab,
-): Promise<void> {
-  try {
-    const result = offlineCategorize(url, title, categoryNames, metadata)
-    const category = matchCategory(result.category, categories)
-    await moveTabToCategory(tabId, windowId, category)
-    await updateRecord(tab, category.name)
-    const mode = (ambiguous || result.confidence !== 'high') ? 'ask' : 'confirm'
-    sendToast(tabId, domain, category.name, categoryNames, mode)
-  } catch (err) {
-    if (err instanceof NoCategoryDecisionError || err instanceof CategoryNotFoundError) {
-      sendToast(tabId, domain, null, categoryNames, 'ask')
-      return
+interface Decision {
+  category: Category | null
+  mode: 'ask' | 'confirm'
+}
+
+async function suggestCategory(tabId: number, url: string, title: string, settings: Settings, target: PageTarget): Promise<Decision> {
+  const names = settings.categories.map(c => c.name)
+  const ask = target.pageByDefault || isAmbiguous(target.domain)
+
+  if (settings.apiKey && settings.useAI !== false) {
+    const block = await getQuotaBlock()
+    if (!block || !isQuotaBlockedToday(block)) {
+      const context = await getRAGContext(settings)
+      const provider = getProvider(settings.provider, settings.apiKey)
+      try {
+        const result = await provider.categorize(url, title, names, context.systemPrompt)
+        await recordAPICall(result.inputTokens, result.outputTokens)
+        if (block) await clearQuotaBlock()
+        return { category: matchCategory(result.category, settings.categories), mode: ask ? 'ask' : 'confirm' }
+      } catch (err) {
+        if (err instanceof QuotaExceededError) {
+          await handleQuotaExceeded(err.provider)
+        } else {
+          console.warn('[Tabwise] AI categorization failed, using offline matching:', err)
+          await recordAPICall(0, 0)
+        }
+      }
     }
-    throw err
-  }
-}
-
-async function handleTab(tab: chrome.tabs.Tab): Promise<void> {
-  try {
-    await categorizeTab(tab)
-  } catch (err) {
-    // A transient browser/API failure must not suppress retries on the next load.
-    if (tab.id !== undefined && lastHandled.get(tab.id) === tab.url) lastHandled.delete(tab.id)
-    throw err
-  }
-}
-
-async function categorizeTab(tab: chrome.tabs.Tab): Promise<void> {
-  const url = tab.url ?? ''
-  const title = tab.title ?? ''
-  if (!isValidTab(url) || !tab.id || !tab.windowId) return
-  if (syncLock) return
-
-  if (lastHandled.get(tab.id) === url) return
-
-  try {
-    const win = await chrome.windows.get(tab.windowId)
-    if (win.type !== 'normal') return
-  } catch { return }
-
-  const settings = await getSettings()
-  if (!settings.onboardingComplete) return
-  if (syncLock || lastHandled.get(tab.id) === url) return
-  lastHandled.set(tab.id, url)
-
-  const tabId = tab.id
-  const windowId = tab.windowId
-  const domain = getDomain(url)
-  const categoryNames = settings.categories.map(c => c.name)
-  const learned = await getLearnedSites()
-  const ambiguous = isAmbiguous(domain)
-
-  if (learned[domain] && categoryNames.includes(learned[domain])) {
-    const category = matchCategory(learned[domain], settings.categories)
-    await moveTabToCategory(tabId, windowId, category)
-    await updateRecord(tab, category.name)
-    return
   }
 
   const metadata = await fetchPageMetadata(tabId)
-
-  if (!settings.apiKey || !(settings.useAI ?? true)) {
-    await applyOfflineDecision(tabId, windowId, domain, url, title, categoryNames, metadata, settings.categories, ambiguous, tab)
-    return
-  }
-
-  const quotaBlock = await getQuotaBlock()
-  if (quotaBlock && isQuotaBlockedToday(quotaBlock)) {
-    await applyOfflineDecision(tabId, windowId, domain, url, title, categoryNames, metadata, settings.categories, ambiguous, tab)
-    return
-  }
-
-  const ragContext = await getRAGContext(settings)
-  const provider = getProvider(settings.provider, settings.apiKey)
-
   try {
-    const result = await provider.categorize(url, title, categoryNames, ragContext.systemPrompt)
-    await recordAPICall(result.inputTokens, result.outputTokens)
-    if (quotaBlock) await clearQuotaBlock()
-    const category = matchCategory(result.category, settings.categories)
-    await moveTabToCategory(tabId, windowId, category)
-    await updateRecord(tab, category.name)
-    sendToast(tabId, domain, category.name, categoryNames, ambiguous ? 'ask' : 'confirm')
-    return
+    const result = offlineCategorize(url, title, names, metadata)
+    return {
+      category: matchCategory(result.category, settings.categories),
+      mode: ask || result.confidence !== 'high' ? 'ask' : 'confirm',
+    }
   } catch (err) {
-    if (err instanceof QuotaExceededError) {
-      await handleQuotaExceeded(err.provider)
-      await applyOfflineDecision(tabId, windowId, domain, url, title, categoryNames, metadata, settings.categories, ambiguous, tab)
-      return
+    if (err instanceof NoCategoryDecisionError || err instanceof CategoryNotFoundError) {
+      return { category: null, mode: 'ask' }
     }
-    if (err instanceof CategoryNotFoundError) {
-      console.warn('[Tabwise] AI returned unmatchable category — using offline:', err.message)
-      await recordAPICall(0, 0)
-      await applyOfflineDecision(tabId, windowId, domain, url, title, categoryNames, metadata, settings.categories, ambiguous, tab)
-      return
+    throw err
+  }
+}
+
+async function currentTab(tabId: number, target: PageTarget): Promise<chrome.tabs.Tab | null> {
+  const tab = await chrome.tabs.get(tabId)
+  if (lastHandled.get(tabId) !== target || !tab.url || tab.pendingUrl) return null
+  return pageTarget(tab.url)?.key === target.key ? tab : null
+}
+
+async function handleTab(tab: chrome.tabs.Tab, bulk = false): Promise<boolean> {
+  const { id, url, windowId } = tab
+  if (id === undefined || !url || syncLock) return false
+  const target = pageTarget(url)
+  if (!target) {
+    lastHandled.delete(id)
+    return false
+  }
+
+  if (!bulk && lastHandled.get(id)?.key === target.key) return false
+  // Each navigation owns its decision, including A → B → A in the same tab.
+  lastHandled.set(id, target)
+  try {
+    const [win, settings, saved] = await Promise.all([chrome.windows.get(windowId), getSettings(), getSavedCategories()])
+    if (win.type !== 'normal' || !settings.onboardingComplete || syncLock || lastHandled.get(id) !== target) return false
+
+    const learned = savedCategory(target, saved, settings.categories)
+    const decision = learned ? null : await suggestCategory(id, url, tab.title ?? '', settings, target)
+    const category = learned ?? decision?.category
+    const live = await currentTab(id, target)
+    if (!live || live.windowId !== windowId) return false
+    if (category) {
+      await moveTabToCategory(id, windowId, category, target.key)
+      if (lastHandled.get(id) !== target) return false
+      await updateRecord(live, category.name)
     }
-    console.error('[Tabwise] AI categorization failed:', err)
-    await recordAPICall(0, 0)
-    await applyOfflineDecision(tabId, windowId, domain, url, title, categoryNames, metadata, settings.categories, ambiguous, tab)
+    if (!bulk && decision && live.active && win.focused) {
+      sendToast(id, target, decision, settings.categories.map(c => c.name))
+    }
+    return !!category
+  } catch (err) {
+    if (lastHandled.get(id) === target) lastHandled.delete(id)
+    throw err
   }
 }
 
@@ -179,21 +153,18 @@ async function handleQuotaExceeded(providerName: string): Promise<void> {
   })
 }
 
-function sendToast(
-  tabId: number,
-  domain: string,
-  category: string | null,
-  categories: string[],
-  mode: 'ask' | 'confirm'
-) {
-  let attempts = 0
-  function attempt() {
-    chrome.tabs.sendMessage(tabId, { type: 'SHOW_TOAST', domain, category, categories, tabId, mode })
-      .catch(() => {
-        if (++attempts < 3) setTimeout(attempt, 1000)
+function sendToast(tabId: number, target: PageTarget, decision: Decision, categories: string[]) {
+  // Let redirects and short visits settle. Never retry against a different page.
+  setTimeout(async () => {
+    try {
+      const tab = await currentTab(tabId, target)
+      if (!tab?.active || !(await chrome.windows.get(tab.windowId)).focused) return
+      await chrome.tabs.sendMessage(tabId, {
+        type: 'SHOW_TOAST', tabId, url: tab.url, domain: target.domain,
+        pageOnly: target.pageByDefault, category: decision.category?.name ?? null, categories, mode: decision.mode,
       })
-  }
-  attempt()
+    } catch { /* Tab closed or its content script was unloaded during navigation. */ }
+  }, 1500)
 }
 
 async function updateRecord(tab: chrome.tabs.Tab, categoryName: string) {
@@ -201,29 +172,27 @@ async function updateRecord(tab: chrome.tabs.Tab, categoryName: string) {
   await updateTabRecords(records => [...records.filter(r => r.tabId !== tab.id), record])
 }
 
-chrome.tabs.onCreated.addListener(tab => {
-  setTimeout(() => {
-    if (!tab.id) return
-    chrome.tabs.get(tab.id, updated => {
-      if (chrome.runtime.lastError) return
-      handleTab(updated).catch(() => {})
-    })
-  }, 3000)
-})
-
-chrome.tabs.onUpdated.addListener((_, changeInfo, tab) => {
-  if (changeInfo.status !== 'complete') return
-  const url = tab.url ?? ''
-  if (url.startsWith('chrome://') || url.startsWith('chrome-extension://') || url.startsWith('dia://')) return
-  handleTab(tab).catch(() => {})
+chrome.tabs.onUpdated.addListener((id, change, tab) => {
+  if (change.url !== undefined) {
+    const next = pageTarget(change.url)
+    const previous = lastHandled.get(id)
+    const samePage = previous !== undefined && previous.key === next?.key
+    if (!samePage) lastHandled.delete(id)
+    chrome.tabs.sendMessage(id, { type: 'NAVIGATED', url: change.url, samePage })
+      .catch(() => { /* A full navigation may have already unloaded the content script. */ })
+  }
+  // History API navigations can change the URL without another load event.
+  if (change.status !== 'complete' && !(change.url !== undefined && tab.status === 'complete')) return
+  handleTab(tab).catch(err => console.warn('[Tabwise] Could not organize tab:', err))
 })
 
 chrome.tabs.onRemoved.addListener(tabId => {
   lastHandled.delete(tabId)
 })
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'INVALIDATE_CACHE') {
+    lastHandled.clear()
     invalidateRAGCache()
     sendResponse({ success: true })
     return true
@@ -242,11 +211,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'DELETE_SITE_TIME') {
     ;(async () => {
       try {
-        await updateScreenTime(data => {
-          const day = { ...data[message.date] }
-          delete day[message.domain]
-          return { ...data, [message.date]: day }
-        })
+        await updateScreenTime((data, history) =>
+          removeActivity(data, history, message.date, message.domain, message.id))
         sendResponse({ success: true })
       } catch { sendResponse({ success: false }) }
     })()
@@ -265,27 +231,36 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === 'REASSIGN_TAB') {
     ;(async () => {
-      try {
-        const settings = await getSettings()
-        const category = settings.categories.find(c => c.name === message.category)
-        if (!category) { sendResponse({ success: false }); return }
+      const settings = await getSettings()
+      const category = settings.categories.find(c => c.name === message.category)
+      const tabId = message.tabId
+      const fromPopup = sender.url === chrome.runtime.getURL('src/popup/index.html')
+      if (!category || !Number.isInteger(tabId) || (!fromPopup && sender.tab?.id !== tabId)) return false
 
-        const tab = await chrome.tabs.get(message.tabId)
-        if (!tab.windowId) { sendResponse({ success: false }); return }
+      const tab = await chrome.tabs.get(tabId)
+      if (!tab.url || tab.pendingUrl || typeof message.url !== 'string') return false
+      const target = pageTarget(tab.url)
+      if (!target || pageTarget(message.url)?.key !== target.key) return false
 
-        await moveTabToCategory(message.tabId, tab.windowId, category)
-
-        if (message.learnDomain) {
-          await saveLearnedSite(message.learnDomain, category.name)
-          invalidateRAGCache()
-        }
-
-        await updateTabRecords(records => records.map(r =>
-          r.tabId === message.tabId ? { ...r, category: category.name } : r
-        ))
-        sendResponse({ success: true })
-      } catch { sendResponse({ success: false }) }
-    })()
+      lastHandled.set(tabId, target)
+      await moveTabToCategory(tabId, tab.windowId, category, target.key)
+      if (!await currentTab(tabId, target)) return false
+      if (target.pageByDefault || message.pageOnly === true) {
+        await saveLearnedPage(target.key, category.id)
+      } else {
+        await saveLearnedSite(target.domain, category.name)
+      }
+      invalidateRAGCache()
+      await updateRecord(tab, category.name)
+      if (fromPopup) {
+        chrome.tabs.sendMessage(tabId, { type: 'DISMISS_TOAST', url: tab.url })
+          .catch(() => { /* The tab may lack a content script, e.g. a PDF. */ })
+      }
+      return true
+    })().then(success => sendResponse({ success })).catch(err => {
+      console.warn('[Tabwise] Could not save category:', err)
+      sendResponse({ success: false })
+    })
     return true
   }
 
@@ -306,9 +281,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     ;(async () => {
       syncLock = true
       try {
-        const [settings, tabRecords, allTabs, allGroups] = await Promise.all([
+        const [settings, tabRecords, saved, allTabs, allGroups] = await Promise.all([
           getSettings(),
           getTabRecords(),
+          getSavedCategories(),
           chrome.tabs.query({}),
           chrome.tabGroups.query({}),
         ])
@@ -321,9 +297,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           const tabsInGroup = allTabs.filter(t => t.groupId === group.id && t.url?.startsWith('http'))
           const catCount = new Map<string, number>()
           for (const tab of tabsInGroup) {
-            const domain = getDomain(tab.url!)
-            const rec = tabRecords.find(r => r.domain === domain) ?? tabRecords.find(r => r.tabId === tab.id)
-            if (rec?.category) catCount.set(rec.category, (catCount.get(rec.category) ?? 0) + 1)
+            const target = pageTarget(tab.url!)
+            if (!target) continue
+            const name = savedCategory(target, saved, settings.categories)?.name ?? recordForTab(tabRecords, tab)?.category
+            if (name) catCount.set(name, (catCount.get(name) ?? 0) + 1)
           }
           let winCat = '', winCount = 0
           for (const [cat, n] of catCount) { if (n > winCount) { winCat = cat; winCount = n } }
@@ -375,73 +352,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ success: false, count: 0 }); return
       }
       const tabs = await chrome.tabs.query({})
-      const validTabs = tabs.filter(t => t.url && isValidTab(t.url) && t.id && t.windowId)
-      const categoryNames = settings.categories.map(c => c.name)
-      const learned = await getLearnedSites()
-      const quotaBlock = await getQuotaBlock()
-      let inOfflineMode = !settings.apiKey || !(settings.useAI ?? true) || !!(quotaBlock && isQuotaBlockedToday(quotaBlock))
-
-      let ragContext: Awaited<ReturnType<typeof buildRAGContext>> | null = null
-      let provider = inOfflineMode ? null : getProvider(settings.provider, settings.apiKey)
-      if (!inOfflineMode) ragContext = await getRAGContext(settings)
-
       let count = 0
-
-      for (const tab of validTabs) {
-        const tabId = tab.id!
-        const windowId = tab.windowId!
-        const url = tab.url!
-        const title = tab.title ?? ''
-        const domain = getDomain(url)
-
+      for (const tab of tabs) {
         try {
-          if (learned[domain] && categoryNames.includes(learned[domain])) {
-            const category = matchCategory(learned[domain], settings.categories)
-            await moveTabToCategory(tabId, windowId, category)
-            await updateRecord(tab, category.name)
-            count++
-            continue
-          }
-
-          let metadata: PageMetadata | null = null
-          let categoryName: string | null = null
-
-          if (!inOfflineMode) {
-            try {
-              const result = await provider!.categorize(url, title, categoryNames, ragContext!.systemPrompt)
-              categoryName = result.category
-              await recordAPICall(result.inputTokens, result.outputTokens)
-            } catch (err) {
-              if (err instanceof QuotaExceededError) {
-                inOfflineMode = true
-                await handleQuotaExceeded(err.provider)
-              } else if (err instanceof CategoryNotFoundError) {
-                console.warn('[Tabwise] REORGANIZE AI returned unmatchable category for', url, err.message)
-                await recordAPICall(0, 0)
-              } else {
-                console.error('[Tabwise] REORGANIZE AI failed for', url, err)
-                await recordAPICall(0, 0)
-              }
-            }
-          }
-
-          if (!categoryName) {
-            metadata = await fetchPageMetadata(tabId)
-            const result = offlineCategorize(url, title, categoryNames, metadata)
-            categoryName = result.category
-          }
-
-          const category = matchCategory(categoryName, settings.categories)
-          await moveTabToCategory(tabId, windowId, category)
-          await updateRecord(tab, category.name)
-          count++
+          if (!tab.url || !pageTarget(tab.url) || tab.id === undefined) continue
+          const live = await chrome.tabs.get(tab.id)
+          if (live.url === tab.url && await handleTab(live, true)) count++
         } catch (err) {
-          if (err instanceof NoCategoryDecisionError || err instanceof CategoryNotFoundError) {
-            // User-initiated bulk reorg: leave tab ungrouped silently; per-tab
-            // toasts would spam. Single-tab path (handleTab) still prompts.
-            continue
-          }
-          // tab disappeared mid-loop or other transient error — skip
+          console.warn('[Tabwise] Skipping unavailable tab:', err)
         }
       }
 
@@ -473,8 +391,7 @@ onAlarm(async () => {
   })
 
   const stale = httpTabs.filter(tab => {
-    const record = pruned.find(r => r.tabId === tab.id)
-      ?? pruned.find(r => r.domain === getDomain(tab.url!))
+    const record = recordForTab(pruned, tab)
     return record !== undefined && Date.now() - record.lastVisited > thresholdMs
   })
 

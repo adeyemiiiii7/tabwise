@@ -1,4 +1,5 @@
-import { Settings, ScreenTimeData, TabRecord, DEFAULT_SETTINGS } from '../types'
+import type { SavedCategories } from './pageMemory'
+import { Settings, ScreenTimeData, PageHistory, TabRecord, DEFAULT_SETTINGS } from '../types'
 
 // Serializes read-modify-write cycles within this JS context. Concurrent tab events
 // (session restore, link bursts) would otherwise read the same snapshot and the last
@@ -33,14 +34,24 @@ export async function getScreenTime(): Promise<ScreenTimeData> {
   return (result.screentime as ScreenTimeData | undefined) ?? {}
 }
 
+export async function getActivityData() {
+  const result = await chrome.storage.local.get(['screentime', 'pageHistory', 'tabs'])
+  return {
+    totals: (result.screentime as ScreenTimeData | undefined) ?? {},
+    history: (result.pageHistory as PageHistory | undefined) ?? {},
+    records: (result.tabs as TabRecord[] | undefined) ?? [],
+  }
+}
+
 export async function updateScreenTime(
-  mutate: (data: ScreenTimeData) => ScreenTimeData,
+  mutate: (data: ScreenTimeData, history: PageHistory, records: TabRecord[]) => ScreenTimeData,
   activeState?: { url: string | null; startedAt: number | null },
 ): Promise<void> {
   await enqueueWrite(async () => {
-    const data = await getScreenTime()
+    const { totals, history, records } = await getActivityData()
     await chrome.storage.local.set({
-      screentime: mutate(data),
+      screentime: mutate(totals, history, records),
+      pageHistory: history,
       ...(activeState === undefined ? {} : { screentimeActive: activeState }),
     })
   })
@@ -58,9 +69,23 @@ export async function updateTabRecords(mutate: (records: TabRecord[]) => TabReco
   })
 }
 
+export async function getSavedCategories(): Promise<SavedCategories> {
+  const result = await chrome.storage.local.get(['learnedSites', 'learnedPages'])
+  return {
+    sites: (result.learnedSites as Record<string, string> | undefined) ?? {},
+    pages: (result.learnedPages as Record<string, string> | undefined) ?? {},
+  }
+}
+
 export async function getLearnedSites(): Promise<Record<string, string>> {
-  const result = await chrome.storage.local.get('learnedSites')
-  return (result.learnedSites as Record<string, string> | undefined) ?? {}
+  return (await getSavedCategories()).sites
+}
+
+export async function saveLearnedPage(key: string, categoryId: string): Promise<void> {
+  await enqueueWrite(async () => {
+    const { pages } = await getSavedCategories()
+    await chrome.storage.local.set({ learnedPages: { ...pages, [key]: categoryId } })
+  })
 }
 
 export async function saveLearnedSite(domain: string, category: string): Promise<void> {

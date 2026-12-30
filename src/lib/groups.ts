@@ -1,3 +1,4 @@
+import { pageTarget } from './pageMemory'
 import { Category } from '../types'
 
 type TabGroupColor = 'grey' | 'blue' | 'red' | 'yellow' | 'green' | 'pink' | 'purple' | 'cyan' | 'orange'
@@ -28,16 +29,19 @@ function enqueue(key: string, op: () => Promise<void>): Promise<void> {
   return next
 }
 
-async function tabInWindow(tabId: number, windowId: number): Promise<chrome.tabs.Tab> {
+async function tabInWindow(tabId: number, windowId: number, expectedKey?: string): Promise<chrome.tabs.Tab> {
   const tab = await chrome.tabs.get(tabId)
   if (tab.windowId !== windowId) throw new Error('Tab moved to another window; grouping cancelled')
+  if (expectedKey && (tab.pendingUrl || !tab.url || pageTarget(tab.url)?.key !== expectedKey)) {
+    throw new Error('Tab navigated before grouping')
+  }
   return tab
 }
 
-async function groupTab(tabId: number, groupId: number, windowId: number): Promise<number> {
+async function groupTab(tabId: number, groupId: number, windowId: number, expectedKey?: string): Promise<number> {
   // A queued categorization may finish after the user drags the tab or group.
   const [tab, group] = await Promise.all([
-    tabInWindow(tabId, windowId),
+    tabInWindow(tabId, windowId, expectedKey),
     chrome.tabGroups.get(groupId),
   ])
   if (group.windowId !== tab.windowId) throw new Error('Group moved to another window; grouping cancelled')
@@ -49,8 +53,8 @@ async function groupTab(tabId: number, groupId: number, windowId: number): Promi
   })
 }
 
-async function createGroup(tabId: number, windowId: number): Promise<number> {
-  await tabInWindow(tabId, windowId)
+async function createGroup(tabId: number, windowId: number, expectedKey?: string): Promise<number> {
+  await tabInWindow(tabId, windowId, expectedKey)
   return new Promise((resolve, reject) => {
     // The API defaults to the current window, NOT the tab's window.
     chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } }, id => {
@@ -60,9 +64,9 @@ async function createGroup(tabId: number, windowId: number): Promise<number> {
   })
 }
 
-async function doMove(tabId: number, windowId: number, category: Category): Promise<void> {
+async function doMove(tabId: number, windowId: number, category: Category, expectedKey?: string): Promise<void> {
   if (isArc) return
-  const currentTab = await tabInWindow(tabId, windowId)
+  const currentTab = await tabInWindow(tabId, windowId, expectedKey)
   const key = cacheKey(windowId, category.name)
   const matches = (group: chrome.tabGroups.TabGroup) => group.windowId === windowId &&
     (group.title === groupTitle(category) || group.title === category.name)
@@ -80,7 +84,7 @@ async function doMove(tabId: number, windowId: number, category: Category): Prom
   if (cached !== undefined) {
     const group = await chrome.tabGroups.get(cached).catch(() => null)
     if (group && matches(group)) {
-      await groupTab(tabId, cached, windowId)
+      await groupTab(tabId, cached, windowId, expectedKey)
       return
     }
     groupCache.delete(key)
@@ -90,12 +94,12 @@ async function doMove(tabId: number, windowId: number, category: Category): Prom
   const allGroups = await chrome.tabGroups.query({})
   const match = allGroups.find(matches)
   if (match) {
-    await groupTab(tabId, match.id, windowId)
+    await groupTab(tabId, match.id, windowId, expectedKey)
     groupCache.set(key, match.id)
     return
   }
 
-  const groupId = await createGroup(tabId, windowId)
+  const groupId = await createGroup(tabId, windowId, expectedKey)
   await chrome.tabGroups.update(groupId, {
     title: groupTitle(category),
     color: colorFromHex(category.color),
@@ -103,8 +107,8 @@ async function doMove(tabId: number, windowId: number, category: Category): Prom
   groupCache.set(key, groupId)
 }
 
-export function moveTabToCategory(tabId: number, windowId: number, category: Category): Promise<void> {
-  return enqueue(String(windowId), () => doMove(tabId, windowId, category))
+export function moveTabToCategory(tabId: number, windowId: number, category: Category, expectedKey?: string): Promise<void> {
+  return enqueue(String(windowId), () => doMove(tabId, windowId, category, expectedKey))
 }
 
 // Pre-register a group ID under a new category name before the browser group is renamed.

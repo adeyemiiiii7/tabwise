@@ -126,6 +126,30 @@ h1 {
   margin-top: 4px;
 }
 
+#page-memory:not([hidden]) {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  align-items: center;
+  margin-bottom: 16px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+#page-category {
+  min-width: 0;
+  color-scheme: dark;
+  background: #151515;
+  border: 1px solid #333;
+  border-radius: 7px;
+  padding: 7px;
+  color: #eee;
+  font: inherit;
+}
+
+#page-status { grid-column: 1 / -1; color: #aaa; font-size: 11px; }
+#page-status:empty { display: none; }
+
 /* ── Section labels ───────────────────────── */
 
 h2 {

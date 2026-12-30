@@ -2,7 +2,7 @@
 // "ask" mode  — persistent with dismiss option; user should pick but can decline
 // "confirm" mode — auto-dismisses in 8s; user can still correct or close immediately
 
-let dismissActiveToast: (() => void) | null = null
+let activeToast: { url: string; dismiss: () => void } | null = null
 
 // Checks whether the extension context is still valid before using any chrome.* API.
 // After a reload, chrome.runtime.id becomes undefined and chrome.* calls throw.
@@ -15,9 +15,11 @@ function showToast(
   category: string | null,
   categories: string[],
   tabId: number,
-  mode: 'ask' | 'confirm'
+  mode: 'ask' | 'confirm',
+  url: string,
+  pageOnly: boolean,
 ) {
-  dismissActiveToast?.()
+  activeToast?.dismiss()
   let dismissTimer: ReturnType<typeof setTimeout> | null = null
 
   const isAsk = mode === 'ask'
@@ -136,7 +138,7 @@ function showToast(
       #tabwise-toast .tw-btn.active { border-color: #fff; background: #fff; color: #111; }
       #tabwise-toast .tw-footer {
         font-size: 10px;
-        color: #666;
+        color: #aaa;
         font-family: 'JetBrains Mono', monospace;
         padding: 8px 14px 12px;
         display: flex;
@@ -144,6 +146,14 @@ function showToast(
         justify-content: space-between;
         gap: 8px;
         border-top: 1px solid #1e1e1e;
+      }
+      #tabwise-toast .tw-scope {
+        font: inherit;
+        color: #ddd;
+        background: #1a1a1a;
+        border: 1px solid #444;
+        border-radius: 5px;
+        padding: 3px;
       }
       #tabwise-toast .tw-dismiss {
         background: none;
@@ -181,7 +191,11 @@ function showToast(
     <div class="tw-cats" id="tw-cat-list"></div>
 
     <div class="tw-footer">
-      <span>${isAsk ? 'Pick once — Tabwise remembers it.' : 'Auto-closes in 8s.'}</span>
+      <span>${pageOnly ? 'Saves for this page only.' : `<label>Save for <select class="tw-scope">
+        <option value="site">This site</option>
+        <option value="page">This page</option>
+      </select></label>`}</span>
+      ${isAsk ? '' : '<span>Closes in 8s</span>'}
       ${isAsk ? '<button class="tw-dismiss" id="tw-skip-btn">Skip for now</button>' : ''}
     </div>
   `
@@ -198,11 +212,13 @@ function showToast(
     // Clean up document-level drag listeners to prevent accumulation
     document.removeEventListener('mousemove', onMouseMove)
     document.removeEventListener('mouseup', onMouseUp)
+    window.removeEventListener('pagehide', dismiss)
     host.remove()
-    if (dismissActiveToast === dismiss) dismissActiveToast = null
+    if (activeToast?.dismiss === dismiss) activeToast = null
   }
 
-  dismissActiveToast = dismiss
+  activeToast = { url, dismiss }
+  window.addEventListener('pagehide', dismiss)
 
   toast.querySelector<HTMLButtonElement>('#tw-close-btn')?.addEventListener('click', dismiss)
   toast.querySelector<HTMLButtonElement>('#tw-skip-btn')?.addEventListener('click', dismiss)
@@ -213,27 +229,30 @@ function showToast(
 
   // ── Category buttons ───────────────────────────────────────
 
+  const scope = toast.querySelector<HTMLSelectElement>('.tw-scope')
+  scope?.addEventListener('focus', () => { if (dismissTimer) clearTimeout(dismissTimer) })
   const catList = toast.querySelector<HTMLElement>('#tw-cat-list')!
   categories.forEach(cat => {
     const btn = document.createElement('button')
     btn.className = 'tw-btn' + (cat === category ? ' active' : '')
     btn.textContent = cat
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
+      if (!isContextValid() || location.href !== activeToast?.url) return dismiss()
       if (dismissTimer) clearTimeout(dismissTimer)
-      // Only call chrome APIs if the extension context is still valid
-      if (isContextValid()) {
-        try {
-          chrome.runtime.sendMessage({
-            type: 'REASSIGN_TAB',
-            tabId,
-            category: cat,
-            learnDomain: domain,
-          }).catch(() => {})
-        } catch { /* context invalidated mid-call — ignore */ }
+      const buttons = catList.querySelectorAll<HTMLButtonElement>('.tw-btn')
+      buttons.forEach(b => { b.disabled = true })
+      try {
+        const result = await chrome.runtime.sendMessage({
+          type: 'REASSIGN_TAB', tabId, url, category: cat, pageOnly: pageOnly || scope?.value === 'page',
+        })
+        if (!result?.success) throw new Error('Could not save category')
+        buttons.forEach(b => b.classList.remove('active'))
+        btn.classList.add('active')
+        dismissTimer = setTimeout(dismiss, 600)
+      } catch {
+        toast.querySelector('.tw-question')!.textContent = 'Could not save. Try again.'
+        buttons.forEach(b => { b.disabled = false })
       }
-      catList.querySelectorAll('.tw-btn').forEach(b => b.classList.remove('active'))
-      btn.classList.add('active')
-      dismissTimer = setTimeout(dismiss, 600)
     })
     catList.appendChild(btn)
   })
@@ -353,10 +372,16 @@ try {
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     try {
       if (msg.type === 'SHOW_TOAST') {
-        showToast(msg.domain, msg.category, msg.categories, msg.tabId, msg.mode)
+        if (location.href !== msg.url || document.hidden) return false
+        showToast(msg.domain, msg.category, msg.categories, msg.tabId, msg.mode, msg.url, msg.pageOnly)
         sendResponse({ success: true })
         return false
       }
+      if (msg.type === 'NAVIGATED' && activeToast && msg.url === location.href && activeToast.url !== msg.url) {
+        if (msg.samePage) activeToast.url = msg.url
+        else activeToast.dismiss()
+      }
+      if (msg.type === 'DISMISS_TOAST' && activeToast?.url === msg.url) activeToast?.dismiss()
       if (msg.type === 'GET_PAGE_METADATA') {
         // Only the top frame answers, otherwise the background gets a response
         // from an iframe (often blank) before the page's real metadata is read.

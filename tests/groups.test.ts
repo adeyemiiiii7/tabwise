@@ -176,3 +176,9 @@ it('rejects a stale New window request instead of moving a different group', asy
   await expect(moveGroupToNewWindow(20, 1)).rejects.toThrow('Group has moved')
   expect(browser.windows.create).not.toHaveBeenCalled()
 })
+
+it('cancels a queued move after the tab navigates to a search', async () => {
+  Object.assign(tabs.get(1)!, { url: 'https://www.google.com/search?q=quick' })
+  await expect(moveTabToCategory(1, 1, school, 'chatgpt:c:notes')).rejects.toThrow('navigated')
+  expect(browser.tabs.group).not.toHaveBeenCalled()
+})

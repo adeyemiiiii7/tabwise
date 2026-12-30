@@ -24,15 +24,23 @@ It works from day one without any setup. Add an AI key in Settings if you want b
 
 ## Features
 
-- **Auto tab grouping** — every new tab is categorised and moved into a Chrome group instantly
+- **Auto tab grouping** — groups eligible pages and skips quick searches and redirects on common search engines
 - **AI or offline** — works without an API key using built-in pattern matching; add OpenAI, Claude, or Gemini to improve accuracy on unfamiliar sites
-- **Learns from corrections** — reassign a tab once and Tabwise remembers that site forever
-- **Screen time dashboard** — daily totals, weekly bar chart, per-category breakdown, top sites
+- **Page memory** — keep separate categories for conversations, documents, videos and other pages on the same site
+- **Screen time dashboard** — daily totals, weekly bar chart, per-category breakdown and top pages with titles
 - **Memory tracker** — see estimated RAM usage per open tab; close idle tabs in one click
 - **Move groups to windows** — split any tab group out to its own Chrome window from the popup
 - **Fully local** — all data lives in your browser. No accounts, no servers, no cloud sync
 
 ---
+
+## Remembering individual pages
+
+Choose a category in the prompt on a ChatGPT conversation or Notion page. Tabwise remembers that page when you reopen it, switch to it in the same tab, or reorganize all tabs. Each new conversation gets its own choice, even if you previously saved one category for all of ChatGPT. Blank chats wait until a conversation URL exists.
+
+Tabwise also recognizes Claude and Gemini chats, Google documents and Drive files, YouTube videos, and Figma files. On other sites, choose **This page** or **This site** in the prompt. Open the toolbar popup and choose **Remember this page** to add or change a page override at any time. For ordinary links, Tabwise matches the origin and path and ignores query strings and fragments.
+
+The dashboard shows seven days of page titles, links, categories and time. Earlier domain totals stay intact. A domain-only row includes time without page detail, such as Google searches. CSV exports continue to use daily domain totals.
 
 ## Screenshots
 
@@ -104,7 +112,7 @@ You can also toggle AI off at any time (Settings → AI Provider → Use AI cate
 
 Tabwise has no backend. All your data — screen time, tab history, learned categorisations, your API key — stays in your browser's local storage.
 
-The only time anything leaves your device is when you configure an AI provider: Tabwise sends a tab's **URL and title** to that provider's API to determine its category. Nothing else is transmitted. Tabwise never sees this data.
+With AI categorization enabled, Tabwise sends your provider the URL and title of pages that need classification, your category names and example domains. Saved page matches and supported search results skip AI classification.
 
 → [Full privacy policy](PRIVACY.md)
 

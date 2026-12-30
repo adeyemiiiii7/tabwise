@@ -1,8 +1,11 @@
+import { pageTarget, recordForTab } from '../lib/pageMemory'
+import type { Category } from '../types'
 import { localDateKey, localDayStart } from '../lib/dates'
-import { readScreenTime } from '../lib/screenTimeClient'
-import { getTabRecords, getSettings } from '../lib/storage'
+import { readActivity } from '../lib/screenTimeClient'
+import { getSettings, getSavedCategories } from '../lib/storage'
 
 function fmt(s: number): string {
+  if (s > 0 && s < 1) return '<1s'
   s = Math.floor(s)
   if (s < 60) return `${s}s`
   if (s < 3600) return `${Math.floor(s / 60)}m`
@@ -24,20 +27,9 @@ function todayKey(): string {
 const el = (id: string) => document.getElementById(id)!
 
 async function renderStats() {
-  const [screentime, records] = await Promise.all([
-    readScreenTime(),
-    getTabRecords(),
-  ])
-
-  const today = screentime[todayKey()] ?? {}
-
-  function liveSeconds(domain: string): number {
-    return today[domain] ?? 0
-  }
-
-  const allDomains = new Set(Object.keys(today))
-
-  const totalSeconds = Array.from(allDomains).reduce((sum, d) => sum + liveSeconds(d), 0)
+  const { records, rows } = await readActivity()
+  const today = rows(todayKey())
+  const totalSeconds = today.reduce((sum, row) => sum + row.seconds, 0)
   const todayStart = localDayStart()
   const organisedToday = records.filter(r => r.lastVisited >= todayStart).length
 
@@ -47,17 +39,15 @@ async function renderStats() {
   try {
     const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
     if (activeTab?.url?.startsWith('http')) {
-      const domain = new URL(activeTab.url).hostname.replace(/^www\./, '')
+      const record = recordForTab(records, activeTab)
       if (activeTab.groupId != null && activeTab.groupId !== -1) {
         try {
           const group = await chrome.tabGroups.get(activeTab.groupId)
           el('active-category').textContent = group.title ?? '—'
         } catch {
-          const record = records.find(r => r.domain === domain)
           el('active-category').textContent = record?.category ?? '—'
         }
       } else {
-        const record = records.find(r => r.domain === domain)
         el('active-category').textContent = record?.category ?? '—'
       }
     } else {
@@ -68,30 +58,54 @@ async function renderStats() {
   }
 
   const list = el('sites-list')
-  const existingItems = list.querySelectorAll('li')
-
-  const topSites = Array.from(allDomains)
-    .map(d => [d, liveSeconds(d)] as [string, number])
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5)
-
-  if (existingItems.length === topSites.length) {
-    // Update in-place to avoid flicker
-    existingItems.forEach((li, i) => {
-      const [domain, secs] = topSites[i]
-      const domEl = li.querySelector<HTMLElement>('.domain')
-      const timeEl = li.querySelector<HTMLElement>('span:last-child')
-      if (domEl) domEl.textContent = domain
-      if (timeEl) timeEl.textContent = fmt(secs)
-    })
-  } else {
-    list.innerHTML = ''
-    topSites.forEach(([domain, secs]) => {
-      const li = document.createElement('li')
-      li.innerHTML = `<span class="domain">${domain}</span><span>${fmt(secs)}</span>`
-      list.appendChild(li)
-    })
+  list.replaceChildren()
+  for (const row of today.slice(0, 5)) {
+    const li = document.createElement('li')
+    const name = document.createElement('span')
+    name.className = 'domain'
+    name.textContent = row.title
+    name.title = row.title + ' · ' + row.domain
+    const time = document.createElement('span')
+    time.textContent = fmt(row.seconds)
+    li.append(name, time)
+    list.appendChild(li)
   }
+}
+
+async function setupPageMemory(categories: Category[]) {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+  if (!tab?.url || tab.id === undefined) return
+  const target = pageTarget(tab.url)
+  if (!target) return
+
+  const { pages } = await getSavedCategories()
+  const select = el('page-category') as HTMLSelectElement
+  const status = el('page-status')
+  for (const category of categories) {
+    const option = new Option(category.name, category.name)
+    option.selected = pages[target.key] === category.id
+    select.add(option)
+  }
+  let saved = select.value
+  el('page-memory').hidden = false
+  select.addEventListener('change', async () => {
+    select.disabled = true
+    status.textContent = 'Saving…'
+    try {
+      const result = await chrome.runtime.sendMessage({
+        type: 'REASSIGN_TAB', tabId: tab.id, url: tab.url, category: select.value, pageOnly: true,
+      })
+      if (!result?.success) throw new Error('Page category was not saved')
+      saved = select.value
+      status.textContent = 'Saved for this page only.'
+      el('active-category').textContent = saved
+    } catch {
+      select.value = saved
+      status.textContent = 'Could not save. Reopen Tabwise and try again.'
+    } finally {
+      select.disabled = false
+    }
+  })
 }
 
 async function init() {
@@ -116,6 +130,7 @@ async function init() {
     modeDesc.textContent = `Tabs classified by ${settings.provider === 'claude' ? 'Claude' : settings.provider === 'gemini' ? 'Gemini' : 'OpenAI'}`
   }
 
+  if (settings.onboardingComplete) await setupPageMemory(settings.categories).catch(err => console.warn('[Tabwise] Page unavailable:', err))
   await renderStats().catch(err => console.error('[Tabwise] Statistics unavailable:', err))
 
   setInterval(() => { void renderStats().catch(() => {}) }, 10_000)

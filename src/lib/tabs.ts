@@ -2,7 +2,7 @@ import { TabRecord } from '../types'
 
 export function getDomain(url: string): string {
   try {
-    return new URL(url).hostname.replace('www.', '')
+    return new URL(url).hostname.replace(/^www\./, '')
   } catch {
     return url
   }

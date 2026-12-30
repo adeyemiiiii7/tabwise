@@ -1,4 +1,4 @@
-import { startTracking, pauseTracking, resumeTracking, getScreenTimeSnapshot } from './screentime'
+import { updateActiveTitle, startTracking, pauseTracking, resumeTracking, getScreenTimeSnapshot } from './screentime'
 
 const ALARM_NAME = 'screentime-checkpoint'
 const IDLE_SECONDS = 60
@@ -13,6 +13,7 @@ export function setupScreenTimeTracking() {
     const run = pending.then(async () => {
       if (requested !== revision) return
       let url: string | null = null
+      let title = ''
       try {
         const [win, idle] = await Promise.all([
           chrome.windows.getLastFocused(),
@@ -22,15 +23,16 @@ export function setupScreenTimeTracking() {
           const [tab] = await chrome.tabs.query({ active: true, windowId: win.id })
           if (tab && !tab.discarded && (idle === 'active' || (tab.audible && !tab.mutedInfo?.muted))) {
             url = tab.url ?? null
+            title = tab.title ?? ''
           }
         }
       } catch { /* No accessible foreground window: stop counting. */ }
       if (requested !== revision) return
       if (!initialized) {
-        await resumeTracking(url)
+        await resumeTracking(url, title)
         initialized = true
       }
-      if (url) await startTracking(url)
+      if (url) await startTracking(url, title)
       else await pauseTracking()
     })
     pending = run.catch(err => console.error('[Tabwise] Screen time update failed:', err))
@@ -43,6 +45,8 @@ export function setupScreenTimeTracking() {
     if (tab.active && (change.url !== undefined || change.audible !== undefined
         || change.mutedInfo !== undefined || change.discarded !== undefined || change.status === 'complete')) {
       void refresh()
+    } else if (tab.active && tab.url && change.title !== undefined) {
+      void updateActiveTitle(tab.url, change.title)
     }
   })
   chrome.windows.onFocusChanged.addListener(() => { void refresh() })

@@ -1,4 +1,5 @@
-import { getLearnedSites, getTabRecords } from './storage'
+import { pageTarget } from './pageMemory'
+import { getSavedCategories, getTabRecords } from './storage'
 import { Settings } from '../types'
 
 export interface RAGContext {
@@ -31,7 +32,7 @@ const SITE_EXAMPLES_BY_CATEGORY: Record<string, string[]> = {
 
 export async function buildRAGContext(settings: Settings): Promise<RAGContext> {
   const [learned, records] = await Promise.all([
-    getLearnedSites(),
+    getSavedCategories(),
     getTabRecords(),
   ])
 
@@ -40,12 +41,14 @@ export async function buildRAGContext(settings: Settings): Promise<RAGContext> {
   const userHistory: Record<string, string[]> = {}
   categoryNames.forEach(name => { userHistory[name] = [] })
 
-  for (const [domain, cat] of Object.entries(learned)) {
+  for (const [domain, cat] of Object.entries(learned.sites)) {
     if (userHistory[cat] && userHistory[cat].length < 8) {
       userHistory[cat].push(domain)
     }
   }
   for (const record of records) {
+    const target = pageTarget(record.url)
+    if (!target || target.pageByDefault || learned.pages[target.key]) continue
     const cat = record.category
     if (userHistory[cat] && userHistory[cat].length < 8 && !userHistory[cat].includes(record.domain)) {
       userHistory[cat].push(record.domain)
